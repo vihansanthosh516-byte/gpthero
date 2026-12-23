@@ -11,6 +11,65 @@ from a local language model.
 - Local version: no account, no upload to a cloud service, no API key.
 - Hosted version: the same app at https://gpthero.app, with Sign in with publik. See "Hosted version" below.
 
+## Run on Windows
+
+You need these once. Run them in PowerShell, then close it and open a new one.
+
+```powershell
+winget install --id Git.Git -e
+```
+
+```powershell
+winget install --id Python.Python.3.12 -e
+```
+
+```powershell
+winget install --id OpenJS.NodeJS.LTS -e
+```
+
+```powershell
+npm install -g pnpm
+```
+
+Get the code:
+
+```powershell
+git clone https://github.com/vihansanthosh516-byte/gpthero.git
+```
+
+```powershell
+cd gpthero
+```
+
+Install the packages (slow the first time):
+
+```powershell
+py -3.12 -m venv .venv
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r engine\requirements.txt -r engine\features\site-interactive\requirements.txt -r engine\features\source-check\requirements.txt -r engine\features\writing-studio\requirements.txt
+```
+
+```powershell
+pnpm --dir web install
+```
+
+Add your OpenRouter key (https://openrouter.ai/keys). Put it after the `=`, then save. Never commit this file.
+
+```powershell
+if (-not (Test-Path .env)) { Set-Content .env 'OPENROUTER_API_KEY=' }; notepad .env
+```
+
+Start the app, then open http://127.0.0.1:3100. `Ctrl+C` stops it.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
+```
+
+The first scan downloads the detector model (about 1.5 GB). With a key, writing features send your text to
+OpenRouter and use free models only. The detector always runs on your computer.
+
 ## What works
 
 Each line below was run with real input on 2026-12-13.
