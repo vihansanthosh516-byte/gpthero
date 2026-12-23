@@ -31,6 +31,7 @@ def publik(mock, monkeypatch):
     with mock_publik.LOCK:
         mock_publik.STATE["installs"]["0" * 36] = {"key": KEY, "claimed": True, "created": 0}
         mock_publik.STATE["keys"][KEY] = "0" * 36
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("LITMUS_LLM_BACKEND", "publik")
     monkeypatch.setenv("LITMUS_PUBLIK_API", mock + "/api/v1")
     monkeypatch.delenv("LITMUS_PUBLIK_MODEL", raising=False)

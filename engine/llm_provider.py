@@ -1,6 +1,11 @@
-"""Small provider interface for LLM calls: a local Ollama server, or publik API for the hosted version.
+"""Small provider interface for LLM calls: OpenRouter, a local Ollama server, or publik API for the hosted version.
 
-Every LLM feature in GPTHero calls `chat()` from this module. Two backends:
+Every LLM feature in GPTHero calls `chat()` from this module.
+
+When OPENROUTER_API_KEY is set (environment, or the .env file in the repo root), EVERY call goes to
+https://openrouter.ai and the text leaves the computer. Only free models are used: OPENROUTER_MODEL
+(default openrouter/free) must be "openrouter/free" or end in ":free", else the default is used.
+A model name passed by a feature is ignored. Without the key, one of these two backends:
 
     ollama  (default on a computer) a local Ollama server. No text leaves the computer and no key is needed.
     publik  (default when hosted)   publik API (OpenAI-compatible /chat/completions). Each call is paid
@@ -9,6 +14,8 @@ Every LLM feature in GPTHero calls `chat()` from this module. Two backends:
                                     in a context variable (set_request_key), and this module reads it.
 
 Environment:
+    OPENROUTER_API_KEY  OpenRouter key (secret). Set: OpenRouter is used, whatever LITMUS_LLM_BACKEND says.
+    OPENROUTER_MODEL    free OpenRouter model  (default openrouter/free)
     LITMUS_LLM_BACKEND  "ollama" or "publik"  (default: publik when the engine is hosted, else ollama)
     LITMUS_LLM_URL      Ollama base URL       (default http://127.0.0.1:11434)
     LITMUS_LLM_MODEL    Ollama default model  (default qwen2.5:7b; qwen2.5:3b is the fast choice)
@@ -55,6 +62,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterator
 
 try:  # inside the engine: reuse its error type so the global handler formats the response
@@ -72,6 +80,39 @@ FAST_MODEL = "qwen2.5:3b"
 DEFAULT_PUBLIK_API = "https://publikhq.com/api/v1"
 DEFAULT_PUBLIK_MODEL = "publik-fast"
 PUBLIK_TIERS = ("publik-fast", "publik-balanced", "publik-smart")
+OPENROUTER_API = "https://openrouter.ai/api/v1"
+OPENROUTER_FREE = "openrouter/free"
+
+
+def _load_env_file(path: Path) -> None:
+    """Read the OPENROUTER_* lines of a .env file. A variable that is already set wins."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return
+    for line in lines:
+        name, sep, value = line.strip().removeprefix("export ").partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or name not in ("OPENROUTER_API_KEY", "OPENROUTER_MODEL"):
+            continue
+        if value[:1] in ('"', "'"):
+            value = value[1:].partition(value[0])[0]
+        else:
+            value = value.split(" #")[0].strip()
+        os.environ.setdefault(name, value)
+
+
+_load_env_file(Path(__file__).resolve().parent.parent / ".env")
+
+
+def _openrouter_key() -> str | None:
+    return os.environ.get("OPENROUTER_API_KEY", "").strip() or None
+
+
+def openrouter_model() -> str:
+    """OPENROUTER_MODEL when it is a free model, else openrouter/free. A paid model is never used."""
+    m = os.environ.get("OPENROUTER_MODEL", "").strip()
+    return m if m == OPENROUTER_FREE or m.endswith(":free") else OPENROUTER_FREE
 
 # The publik key of the request that is running now (set by the middleware in main.py).
 _REQUEST_KEY: contextvars.ContextVar[str | None] = contextvars.ContextVar("litmus_publik_key", default=None)
@@ -101,7 +142,9 @@ def _hosted() -> bool:
 
 
 def backend() -> str:
-    """"publik" or "ollama" (read at each call, so a test can change it)."""
+    """"openrouter", "publik" or "ollama" (read at each call, so a test can change it)."""
+    if _openrouter_key():
+        return "openrouter"
     b = os.environ.get("LITMUS_LLM_BACKEND", "").strip().lower()
     if b in ("publik", "ollama"):
         return b
@@ -109,6 +152,8 @@ def backend() -> str:
 
 
 def base_url() -> str:
+    if backend() == "openrouter":
+        return OPENROUTER_API
     if backend() == "publik":
         return publik_base()
     return os.environ.get("LITMUS_LLM_URL", DEFAULT_URL).rstrip("/")
@@ -128,6 +173,8 @@ def publik_model(model: str | None = None) -> str:
 
 
 def default_model() -> str:
+    if backend() == "openrouter":
+        return openrouter_model()
     if backend() == "publik":
         return publik_model()
     return os.environ.get("LITMUS_LLM_MODEL", DEFAULT_MODEL)
@@ -135,6 +182,8 @@ def default_model() -> str:
 
 def served_model(model: str | None = None) -> str:
     """The model name a result reports: the publik tier in the hosted version, else the local model that was asked for."""
+    if backend() == "openrouter":
+        return openrouter_model()
     if backend() == "publik":
         return publik_model(model)
     return model or default_model()
@@ -250,7 +299,7 @@ def chat(
     options      Ollama options, e.g. {"temperature": 0.2, "num_ctx": 8192, "num_predict": 512}
     keep_alive   how long Ollama keeps the model in memory, e.g. "10m" (Ollama only)
     """
-    if backend() == "publik":
+    if backend() in ("publik", "openrouter"):  # both speak the OpenAI /chat/completions protocol
         return _publik_chat(messages, model, json_schema, stream, timeout, options)
     body = _body(messages, model, json_schema, stream, options, keep_alive)
     if stream:
@@ -317,7 +366,8 @@ def _scrub(text: Any, key: str | None) -> str:
 def _publik_body(messages, model, stream, options) -> dict:
     if not isinstance(messages, list) or not messages:
         raise LLMError("invalid_request", "messages must be a non-empty list of {role, content}.", 400)
-    body: dict[str, Any] = {"model": publik_model(model), "messages": messages, "stream": bool(stream)}
+    name = openrouter_model() if backend() == "openrouter" else publik_model(model)
+    body: dict[str, Any] = {"model": name, "messages": messages, "stream": bool(stream)}
     opts = options or {}
     # The Ollama options that have an OpenAI field; the others (num_ctx, keep_alive, ...) have no meaning here.
     if isinstance(opts.get("temperature"), (int, float)):
@@ -379,9 +429,34 @@ def _publik_error(status: int, raw: bytes, key: str | None) -> Exception:
                     {"status": status})
 
 
+def _openrouter_error(status: int, raw: bytes, key: str | None) -> Exception:
+    try:
+        err = (json.loads(raw.decode("utf-8", "replace")) or {}).get("error") or {}
+        msg = err.get("message") if isinstance(err, dict) else err
+    except (ValueError, AttributeError):
+        msg = ""
+    msg = _scrub(msg, key)
+    details = {"status": status}
+    if status in (401, 403):
+        return LLMError("llm_error", f"OpenRouter refused the request. Check OPENROUTER_API_KEY. {msg}".strip(), 502,
+                        details)
+    if status == 402:
+        return LLMError("insufficient_credit", msg or "The OpenRouter account has no credit.", 402, details)
+    if status in (408, 429):
+        return LLMError("llm_unavailable", f"OpenRouter is busy or the free limit is used up. {msg}".strip(), 503,
+                        details)
+    if status >= 500:
+        return LLMError("llm_unavailable", "OpenRouter did not answer. Try again later.", 503, details)
+    if status == 400:
+        return _Refused(msg or "The request was refused.")
+    return LLMError("llm_error", f"OpenRouter answered with HTTP {status}. {msg}".strip(), 502, details)
+
+
 def _publik_open(body: dict, key: str, timeout: float):
+    openrouter = backend() == "openrouter"
+    api = OPENROUTER_API if openrouter else publik_base()
     req = urllib.request.Request(
-        publik_base() + "/chat/completions",
+        api + "/chat/completions",
         data=json.dumps(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
@@ -395,17 +470,17 @@ def _publik_open(body: dict, key: str, timeout: float):
     except urllib.error.HTTPError as e:
         raw = e.read()
         e.close()
-        raise _publik_error(e.code, raw, key) from None
+        raise (_openrouter_error if openrouter else _publik_error)(e.code, raw, key) from None
     except urllib.error.URLError as e:
         if isinstance(e.reason, (socket.timeout, TimeoutError)):
             raise LLMError("llm_timeout", f"The language model did not answer within {timeout:.0f} s.", 504) from None
         raise LLMError("llm_unavailable", "The language model service does not answer. Check the connection.", 503,
-                       {"url": publik_base()}) from None
+                       {"url": api}) from None
     except (socket.timeout, TimeoutError):
         raise LLMError("llm_timeout", f"The language model did not answer within {timeout:.0f} s.", 504) from None
     except (ConnectionError, OSError):
         raise LLMError("llm_unavailable", "The language model service does not answer. Check the connection.", 503,
-                       {"url": publik_base()}) from None
+                       {"url": api}) from None
 
 
 def _json_instruction(schema: dict | str) -> str:
@@ -466,7 +541,9 @@ def _response_format(json_schema: dict | str) -> dict:
 
 
 def _publik_chat(messages, model, json_schema, stream, timeout, options):
-    key = request_key()  # read now, in the request's context: a generator may run later in another thread
+    openrouter = backend() == "openrouter"
+    # read now, in the request's context: a generator may run later in another thread
+    key = _openrouter_key() if openrouter else request_key()
     body = _publik_body(messages, model, stream, options)
     if json_schema is not None and "temperature" not in body:
         body["temperature"] = 0
@@ -476,6 +553,8 @@ def _publik_chat(messages, model, json_schema, stream, timeout, options):
         raise LLMError("sign_in_required", _SIGN_IN, 401)
     t0 = time.monotonic()
     raw = None
+    if openrouter and json_schema is not None:  # many free models ignore response_format: say it in words too
+        body["messages"] = messages = _with_system(messages, _json_instruction(json_schema))
     if json_schema is not None:
         try:
             raw = _publik_json(dict(body, response_format=_response_format(json_schema)), key, timeout)
@@ -508,6 +587,10 @@ def _publik_chat(messages, model, json_schema, stream, timeout, options):
         raw=raw,
     )
     if json_schema is not None:
+        if openrouter:  # some models put the JSON in a ``` fence
+            text = content.strip()
+            if text.startswith("```") and text.endswith("```"):
+                content = result.content = text[3:-3].removeprefix("json").strip()
         try:
             result.data = json.loads(content)
         except ValueError:
@@ -538,6 +621,10 @@ def _publik_json(body: dict, key: str, timeout: float) -> dict:
         raise LLMError("llm_error", "The language model service sent an answer that is not JSON.", 502) from None
     if not isinstance(data, dict):
         raise LLMError("llm_error", "The language model service sent an answer that is not a JSON object.", 502)
+    if backend() == "openrouter" and data.get("error"):  # OpenRouter can report a provider failure with HTTP 200
+        code = data["error"].get("code") if isinstance(data["error"], dict) else None
+        err = _openrouter_error(code if isinstance(code, int) else 502, text.encode(), key)
+        raise LLMError("llm_error", err.message, 502) if isinstance(err, _Refused) else err
     return data
 
 
@@ -584,6 +671,8 @@ def _publik_stream(body: dict, key: str | None, json_schema, timeout: float) -> 
 
 def models(timeout: float = 5.0) -> list[str]:
     """Names of the installed Ollama models (publik backend: the tier in use). Raises LLMError("llm_unavailable")."""
+    if backend() == "openrouter":
+        return [openrouter_model()]
     if backend() == "publik":
         return [publik_model()]
     url = base_url()
@@ -598,7 +687,11 @@ def models(timeout: float = 5.0) -> list[str]:
 def status(timeout: float = 3.0) -> dict:
     """{"ok", "backend", "url", "default_model", "models", "default_model_installed", "error"} - never raises.
 
+    openrouter backend: no network call. ok = a key is set (it is not checked here).
     publik backend: no network call. ok = the base URL is set and the current request has a publik key."""
+    if backend() == "openrouter":
+        return {"ok": True, "backend": "openrouter", "url": OPENROUTER_API, "default_model": openrouter_model(),
+                "models": [openrouter_model()], "default_model_installed": True}
     if backend() == "publik":
         has_key = bool(request_key())
         out: dict[str, Any] = {"ok": bool(publik_base()) and has_key, "backend": "publik", "url": publik_base(),
